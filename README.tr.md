@@ -7,7 +7,7 @@ Hacimli kod işlerini resmi [Antigravity CLI](https://antigravity.google) (`agy`
 > Yalnızca Windows (PowerShell 5.1). Kişisel bir projedir; Anthropic ve Google ile bağlantısı yoktur.
 
 ## Neden
-Büyük ve mekanik işler Claude'un kullanım limitini hızla tüketir. Google AI aboneliğin de varsa bu yükü Gemini kotası taşıyabilir. Amaç, Claude'u karar verme ve doğrulama için kullanmak. **Ne kadar tasarruf sağladığı henüz ölçülmedi.**
+Büyük ve mekanik işler Claude'un kullanım limitini hızla tüketir. Google AI aboneliğin de varsa bu yükü Gemini kotası taşıyabilir. Amaç, Claude'u karar verme ve doğrulama için kullanmak.
 
 ## Nasıl çalışır
 ```

@@ -7,7 +7,7 @@ A [Claude Code](https://code.claude.com/docs) skill that hands bulky coding work
 > Windows only (PowerShell 5.1). Personal project, not affiliated with Anthropic or Google.
 
 ## Why
-Large mechanical jobs use up Claude's usage limits quickly. If you also have a Google AI plan, its Gemini quota can take that load. The aim is to spend Claude on decisions and verification. **How much usage this saves has not been measured yet.**
+Large mechanical jobs use up Claude's usage limits quickly. If you also have a Google AI plan, its Gemini quota can take that load. The aim is to spend Claude on decisions and verification.
 
 ## How it works
 ```
