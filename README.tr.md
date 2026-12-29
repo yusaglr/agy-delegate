@@ -82,3 +82,6 @@ Bu araç, değiştirilmemiş `agy`'yi senin hesabınla çağırır. 29 Aralık 2
 | `skill/agy-doctor.ps1` | Sağlık ve sızma testleri |
 | `skill/agy-clean.ps1`, `skill/agy-watch.ps1` | Eski kayıtları temizleme, canlı log izleme |
 | `agents/` | `agy` için yalın ajan tanımları |
+
+## Lisans
+[MIT](LICENSE)

@@ -80,3 +80,6 @@ This tool calls the unmodified `agy` with your own account. When read on 29 Dece
 | `skill/agy-doctor.ps1` | Health and escape tests |
 | `skill/agy-clean.ps1`, `skill/agy-watch.ps1` | Clean old records, follow the live log |
 | `agents/` | Minimal agent definitions for `agy` |
+
+## License
+[MIT](LICENSE)
