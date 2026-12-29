@@ -18,8 +18,10 @@ foreach ($d in 'tasks', 'runs', 'responses', 'sandbox') {
     if (-not (Test-Path $dir)) { continue }
     # Date is parsed from the run ID; non-ID names (per-project sandboxes, locks) do not match
     $old = @(Get-ChildItem -LiteralPath $dir -Force | Where-Object {
-        $_.Name -match '^(\d{8})-\d{6}-[0-9a-f]{6}' -and [datetime]::ParseExact($Matches[1], 'yyyyMMdd', $null) -lt $cut -and
-        -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+        $dt = [datetime]::MinValue
+        $_.Name -match '^(\d{8})-\d{6}-[0-9a-f]{6}' -and
+        [datetime]::TryParseExact($Matches[1], 'yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$dt) -and
+        $dt -lt $cut -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
     $size = 0; foreach ($o in $old) { $size += (Get-ChildItem -LiteralPath $o.FullName -Recurse -File -Force | Measure-Object Length -Sum).Sum }
     "{0,-10} {1,4} items  {2,7:N2} MB{3}" -f $d, $old.Count, ($size / 1MB), $(if ($old.Count) { $nm = @($old.Name | Sort-Object); "  ($($nm[0].Substring(0,8)) - $($nm[-1].Substring(0,8)))" })
     $total += $size; $n += $old.Count

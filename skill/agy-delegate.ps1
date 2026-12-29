@@ -32,7 +32,7 @@
   -QuotaInfo: Prints current quota + measured per-model cost (for proactive quota decisions).
 
   Sessions: Calls for the same (project folder + mode family) continue via --conversation
-  (families: work = review/edit/plan, discuss). -NewSession starts a fresh conversation (use -Handoff to carry context),
+  (groups: review/plan, edit, discuss, image; -Power and -Plugins runs are separate). -NewSession starts a fresh conversation (use -Handoff to carry context),
   -Compact "<focus>" compacts the active conversation first, -NoSession runs one-off (for parallel jobs).
   Auto-compaction: AGY_CLI_AUTO_COMPACT_OVERRIDE = -CompactAt (default 80%).
 
@@ -85,6 +85,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding $false
+[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture   # case-insensitive -match depends on it
 $env:AGY_CLI_DISABLE_AUTO_UPDATE = 'true'   # version should only change intentionally (agy update + agy-doctor.ps1 -Live)
 [Console]::OutputEncoding = $utf8
 $OutputEncoding = $utf8
@@ -118,7 +119,9 @@ $PowerCmd  = switch ($Power) { 'workflow' { '/run-workflow' } 'teamwork' { '/tea
 $ShellOn   = $Mode -in @('edit','review','plan')   # shell runs only in terminal sandbox (unsandboxed(*) deny)
 $PoolName  = if ($Model -like 'claude-*') { 'Claude*' } else { 'Gemini*' }
 $PkgDomains = @('pypi.org','files.pythonhosted.org','registry.npmjs.org','github.com','codeload.github.com','objects.githubusercontent.com')
-$Family    = switch ($Mode) { 'discuss' { 'discuss' } 'image' { 'image' } default { 'work' } }
+# agy keeps the agent a conversation started with, so each agent gets its own conversation (an edit resumed from a review had no write tools)
+$Family    = switch ($Mode) { 'discuss' { 'discuss' } 'image' { 'image' } 'edit' { 'edit' } default { 'work' } }
+if ($Power) { $Family += '-power' } elseif ($Plugins -and $Mode -ne 'image') { $Family += '-plus' }
 # Documented context windows (models.md); others unknown
 $Window = if ($Model -match '^gemini-(4-neon|helium)-') { 524288 } else { 0 }
 
@@ -177,7 +180,7 @@ function Quote-Arg([string]$a) {
 }
 
 # Resolves junctions/symlinks to the real path (PS 5.1 Resolve-Path does not)
-function Get-RealPath([string] $path) {
+function Get-RealPath([string] $path, [switch] $Optional) {
     if (-not ('AgyDelegate.Native' -as [type])) {
         Add-Type -Namespace AgyDelegate -Name Native -MemberDefinition @'
 [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
@@ -187,12 +190,22 @@ public static extern uint GetFinalPathNameByHandle(Microsoft.Win32.SafeHandles.S
 '@
     }
     $h = [AgyDelegate.Native]::CreateFile($path, 0, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
-    if ($h.IsInvalid) { Fail "Could not resolve real path: $path" }
+    if ($h.IsInvalid) { if ($Optional) { return $null }; Fail "Could not resolve real path: $path" }
     try {
         $b = New-Object System.Text.StringBuilder 4096
-        if ([AgyDelegate.Native]::GetFinalPathNameByHandle($h, $b, 4096, 0) -eq 0) { Fail "Could not resolve real path: $path" }
+        if ([AgyDelegate.Native]::GetFinalPathNameByHandle($h, $b, 4096, 0) -eq 0) { if ($Optional) { return $null }; Fail "Could not resolve real path: $path" }
     } finally { $h.Dispose() }
-    return ($b.ToString() -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', '').TrimEnd('\')
+    $r = ($b.ToString() -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', '').TrimEnd('\')
+    if ($r -match '^[A-Za-z]:$') { $r += '\' }
+    return $r
+}
+# Explicitly passed files: notes and skills are allowed, credential folders never
+function Assert-FileAllowed([string] $file) {
+    $real = Get-RealPath $file
+    foreach ($ok in @($VaultDir | Where-Object { $_ }) + @(Join-Path $env:USERPROFILE '.claude\skills')) {
+        if ((Test-Path -LiteralPath $ok) -and (Test-Inside $real (Get-RealPath $ok))) { return }
+    }
+    foreach ($pd in @(Get-ProtectedDirs)) { if (Test-Inside $real $pd) { Fail "File is inside a protected folder ($pd): $file" } }
 }
 function Test-Inside([string] $child, [string] $parent) {
     return ($child.TrimEnd('\') + '\').StartsWith($parent.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
@@ -217,7 +230,7 @@ function Use-StateLock([scriptblock] $body) {
 }
 function Read-Sessions {
     $h = @{}
-    if (Test-Path $SessFile) {
+    if (Test-Path -LiteralPath $SessFile) {
         (([IO.File]::ReadAllText($SessFile, $utf8)) | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $h[$_.Name] = $_.Value }
     }
     return $h
@@ -234,7 +247,8 @@ function Update-Session([string] $key, $value) {
 }
 
 # Sensitive file names (tracked or gitignored alike)
-$SecretPattern = '^\.env(\..+)?$|\.(pem|key|p12|pfx|kdbx)$|^id_(rsa|ed25519|ecdsa)|credential|secret|^token.*\.json$|^\.netrc$|^\.npmrc$|^\.pypirc$'
+# Culture-invariant: with a Turkish culture 'ID_RSA' would not match 'id_rsa'
+$SecretPattern = New-Object regex '^\.env(\..+)?$|\.(pem|key|p12|pfx|kdbx)$|^id_(rsa|ed25519|ecdsa)|credential|secret|^token.*\.json$|^\.netrc$|^\.npmrc$|^\.pypirc$|oauth_creds|token_cache|^auth\.json$|^\.claude\.json$', 'IgnoreCase,CultureInvariant'
 $SkipDirs = @('.git','node_modules','.venv','venv','__pycache__','.mypy_cache','.pytest_cache','.agy-cache')
 function Find-SecretFiles($root) {
     $found = New-Object System.Collections.Generic.List[string]
@@ -277,26 +291,22 @@ function Get-OutsideDenyTargets([string[]] $keep) {
         $isKeptOrInside = $false
         foreach ($k in $keep) { if (($p.TrimEnd('\') + '\').StartsWith($k + '\', [StringComparison]::OrdinalIgnoreCase)) { $isKeptOrInside = $true } }
         if ($isKeptOrInside) { continue }
-        # junction/symlink targets (PS 5.1 does not expose .Target -> cmd dir /AL)
-        $linkTargets = @{}
-        foreach ($line in (cmd /c "dir /AL /A `"$p`"" 2>$null)) {
-            if ($line -match '<(JUNCTION|SYMLINKD?)>\s+(.+?)\s+\[(.+)\]\s*$') { $linkTargets[$Matches[2]] = $Matches[3].TrimEnd('\') }
-        }
         foreach ($child in (Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue)) {
             if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
                 # agy resolves rules to target paths: denying "C:\Documents and Settings" -> C:\Users would also deny kept paths.
-                # Skip if the target is on the kept chain (ancestor/equal) or inside a kept path; otherwise keep in deny list.
-                $tgt = $linkTargets[$child.Name]
+                # Skip if the target is on the kept chain (ancestor/equal) or inside a kept path; unresolvable links stay denied.
+                $tgt = Get-RealPath $child.FullName -Optional
                 if ($tgt) {
-                    $skip = $onChain.Contains($tgt)
-                    foreach ($k in $keep) { if (($tgt + '\').StartsWith($k + '\', [StringComparison]::OrdinalIgnoreCase)) { $skip = $true } }
+                    $tgtTrim = $tgt.TrimEnd('\')
+                    $skip = $onChain.Contains($tgtTrim)
+                    foreach ($k in $keep) { if (($tgtTrim + '\').StartsWith($k + '\', [StringComparison]::OrdinalIgnoreCase)) { $skip = $true } }
                     if ($skip) { continue }
                 }
             }
             if (-not $onChain.Contains($child.FullName.TrimEnd('\'))) { $targets.Add($child.FullName) }
         }
     }
-    $keepRoots = $keep | ForEach-Object { [IO.Path]::GetPathRoot($_) }
+    $keepRoots = @($keep | ForEach-Object { [IO.Path]::GetPathRoot($_ + '\') })
     foreach ($drv in [IO.DriveInfo]::GetDrives()) {
         if ($keepRoots -notcontains $drv.Name) { $targets.Add($drv.Name.TrimEnd('\')) }
     }
@@ -384,7 +394,7 @@ function Select-SandboxSafeTargets([System.Collections.Generic.List[string]] $ta
 }
 
 # --- Preflight checks --------------------------------------------------------
-if (-not (Test-Path $Agy)) { Fail "agy.exe not found: $Agy" }
+if (-not (Test-Path -LiteralPath $Agy)) { Fail "agy.exe not found: $Agy" }
 
 if ($QuotaInfo) {
     # Data for proactive quota decisions: current quota + average per-model cost from before/after log entries
@@ -394,8 +404,8 @@ if ($QuotaInfo) {
         else { "$($pl[1]): unreadable." }
     }
     $rows = @()
-    if (Test-Path $LogFile) {
-        $rows = Get-Content $LogFile -Encoding UTF8 | ForEach-Object { try { $_ | ConvertFrom-Json } catch { } } |
+    if (Test-Path -LiteralPath $LogFile) {
+        $rows = Get-Content -LiteralPath $LogFile -Encoding UTF8 | ForEach-Object { try { $_ | ConvertFrom-Json } catch { } } |
                 Where-Object { $_.q5h_before -ne $null -and $_.q5h_after -ne $null -and $_.q5h_after -le $_.q5h_before -and $_.qw_after -le $_.qw_before }
     }
     if (-not $rows) { "No runs with before/after quota measurements yet; a few calls are needed for estimates."; exit 0 }
@@ -415,21 +425,21 @@ if ($QuotaInfo) {
 if (-not $WorkDir) { Fail "-WorkDir is required." }
 # Tool/permission behavior can change silently across versions: never run an unverified agy on a real project
 $healthFile = Join-Path $Base 'health.json'
-$verified = if (Test-Path $healthFile) { try { [IO.File]::ReadAllText($healthFile) | ConvertFrom-Json } catch { $null } } else { $null }
-$agyItem = Get-Item $Agy
+$verified = if (Test-Path -LiteralPath $healthFile) { try { [IO.File]::ReadAllText($healthFile) | ConvertFrom-Json } catch { $null } } else { $null }
+$agyItem = Get-Item -LiteralPath $Agy
 if (-not $SkipVersionCheck -and (-not $verified -or $verified.stamp -ne "$($agyItem.Length)|$($agyItem.LastWriteTimeUtc.Ticks)")) {
     Fail "agy version not verified (last verified: $(if ($verified) { $verified.version } else { 'none' })). Run blocked. Run first: agy-doctor.ps1 -Live"
 }
 if ($Fix -and ($Mode -ne 'edit' -or $NoSession -or $NewSession)) { Fail "-Fix requires edit mode in a resumed session (cannot be used with -NoSession or -NewSession)." }
 if ($Power -eq 'workflow' -and $Mode -eq 'edit') { Fail "-Power workflow is forbidden in edit mode (script runs outside the sandbox). Use review/plan, or -Power swarm for multi-file edits." }
-if ($JsonSchema -and -not (Test-Path $JsonSchema -PathType Leaf)) { Fail "JsonSchema file not found: $JsonSchema" }
+if ($JsonSchema -and -not (Test-Path -LiteralPath $JsonSchema -PathType Leaf)) { Fail "JsonSchema file not found: $JsonSchema" }
 if (-not $Git) { Fail "git.exe not found on PATH." }
 if ($Power -and $Mode -in @('discuss','image')) { Fail "-Power is only supported in review/edit/plan modes." }
 $protected = @(Get-ProtectedDirs)
 $AddDirFull = @()
 foreach ($d in $AddDir) {
-    if (-not (Test-Path $d -PathType Container)) { Fail "AddDir is missing or not a folder: $d" }
-    $full = Get-RealPath (Resolve-Path $d).ProviderPath
+    if (-not (Test-Path -LiteralPath $d -PathType Container)) { Fail "AddDir is missing or not a folder: $d" }
+    $full = Get-RealPath (Resolve-Path -LiteralPath $d).ProviderPath
     foreach ($pd in $protected) {
         if ((Test-Inside $full $pd) -or (Test-Inside $pd $full)) { Fail "AddDir: '$full' overlaps a protected folder ($pd). Pass notes vault files via -IncludeFiles; choose a narrower folder." }
     }
@@ -437,15 +447,15 @@ foreach ($d in $AddDir) {
 }
 foreach ($m in $Mcp) { if ($m -notmatch '^[\w.-]+/([\w.-]+|\*)$') { Fail "Mcp format must be 'server/tool' or 'server/*': $m" } }
 if ($Power -and $Compact) { Fail "-Power and -Compact cannot be used in the same turn." }
-if ($AgentName -and -not (Test-Path (Join-Path $AgentDir "$AgentName.md"))) { Fail "Agent definition not found: $AgentDir\$AgentName.md" }
-if (-not (Test-Path $WorkDir -PathType Container)) { Fail "WorkDir not found: $WorkDir" }
-$WorkDir = Get-RealPath (Resolve-Path $WorkDir).ProviderPath
+if ($AgentName -and -not (Test-Path -LiteralPath (Join-Path $AgentDir "$AgentName.md"))) { Fail "Agent definition not found: $AgentDir\$AgentName.md" }
+if (-not (Test-Path -LiteralPath $WorkDir -PathType Container)) { Fail "WorkDir not found: $WorkDir" }
+$WorkDir = Get-RealPath (Resolve-Path -LiteralPath $WorkDir).ProviderPath
 if ($NoSession -and ($NewSession -or $Compact)) { Fail "-NoSession cannot be combined with -NewSession or -Compact." }
 
 if (-not $Task -and -not $TaskFile) { Fail "-Task or -TaskFile is required." }
 if ($TaskFile) {
-    if (-not (Test-Path $TaskFile)) { Fail "TaskFile not found: $TaskFile" }
-    $Task = [IO.File]::ReadAllText((Resolve-Path $TaskFile).Path, $utf8)
+    if (-not (Test-Path -LiteralPath $TaskFile)) { Fail "TaskFile not found: $TaskFile" }
+    $Task = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $TaskFile).ProviderPath, $utf8)
 }
 if ([string]::IsNullOrWhiteSpace($Task)) { Fail "Task text is empty." }
 
@@ -487,7 +497,7 @@ if (-not $useSandbox) {
     $isOwnSkill = (Test-Path -LiteralPath $ownSkill) -and (Test-Inside $WorkDir (Get-RealPath $ownSkill))
     foreach ($pd in $protected) {
         if (Test-Inside $pd $WorkDir) { Fail "WorkDir contains a protected folder ($pd). Pass the project folder directly." }
-        if (-not $isOwnSkill -and (Test-Inside $WorkDir $pd)) { Fail "WorkDir is inside a protected folder ($pd). Pass content via -IncludeFiles." }
+        if (-not $isOwnSkill -and (Test-Inside $WorkDir $pd)) { Fail "WorkDir is inside a protected folder ($pd). Notes and skills can be passed with -IncludeFiles." }
     }
 }
 # agy leaves Temp open in the sandbox and file tools, allowing reads/writes to loose files in parent folders
@@ -505,7 +515,7 @@ if ($ShellOn) {
 # Git paths: in a worktree or repo subfolder, .git is NOT a folder inside RunDir
 $gitDir = $null; $gitCommon = $null
 function Test-GitConfigToken([string] $cfg) {
-    return (Test-Path -LiteralPath $cfg -PathType Leaf) -and ([IO.File]::ReadAllText($cfg) -match '(?i)://[^/\s:@]+:[^/\s@]+@|\bgh[pousr]_[A-Za-z0-9]{20,}|github_pat_|extraheader\s*=\s*.*authorization')
+    return (Test-Path -LiteralPath $cfg -PathType Leaf) -and [regex]::IsMatch([IO.File]::ReadAllText($cfg), '(?i)://[^/\s:@]+:[^/\s@]+@|\bgh[pousr]_[A-Za-z0-9]{20,}|github_pat_|extraheader\s*=\s*.*authorization', 'IgnoreCase,CultureInvariant')
 }
 foreach ($d in $AddDirFull) { if (Test-GitConfigToken (Join-Path $d '.git\config')) { Fail "AddDir: $d\.git\config contains an embedded access token; remove it from the remote URL first." } }
 if ($isGit -and -not $useSandbox) {
@@ -526,15 +536,18 @@ New-Item -ItemType Directory -Force $TaskDir, $RespDir, $SandRoot, $RunsDir | Ou
 # Working folder: sandbox is per-project and STABLE because conversations stay bound to the first turn's folder
 $RunDir = $WorkDir
 if ($useSandbox) {
-    $RunDir = if ($NoSession) { Join-Path $SandRoot $id } else { Join-Path $SandRoot ("{0}-{1}-{2}" -f (Split-Path $WorkDir -Leaf), (Get-ShortHash $WorkDir), $Family) }
+    $leaf = if ($WorkDir -match '^([A-Za-z]):\\?$') { "drive-$($Matches[1])" } else { Split-Path $WorkDir -Leaf }
+    $RunDir = if ($NoSession) { Join-Path $SandRoot $id } else { Join-Path $SandRoot ("{0}-{1}-{2}" -f $leaf, (Get-ShortHash $WorkDir), $Family) }
     New-Item -ItemType Directory -Force $RunDir | Out-Null
 }
 $imageNames = @()
 foreach ($img in $Images) {
-    if (-not (Test-Path $img -PathType Leaf)) { Fail "Images: file not found: $img" }
-    if ($img -notmatch '\.(png|jpe?g|webp|gif)$') { Fail "Images: only png/jpg/webp/gif supported: $img" }
-    Copy-Item $img -Destination $RunDir -Force
-    $imageNames += (Join-Path $RunDir (Split-Path $img -Leaf))
+    if (-not (Test-Path -LiteralPath $img -PathType Leaf)) { Fail "Images: file not found: $img" }
+    $imgPath = Get-RealPath (Resolve-Path -LiteralPath $img).ProviderPath   # follow symlinks, so the checks see the real file
+    Assert-FileAllowed $imgPath
+    if ($imgPath -notmatch '\.(png|jpe?g|webp|gif)$') { Fail "Images: only png/jpg/webp/gif supported: $img" }
+    Copy-Item -LiteralPath $imgPath -Destination $RunDir -Force
+    $imageNames += (Join-Path $RunDir (Split-Path $imgPath -Leaf))
 }
 
 # --- Session -----------------------------------------------------------------
@@ -567,11 +580,13 @@ if ($Handoff -and $sessionState -eq 'new') {
 $totalBytes = 0
 foreach ($f in $IncludeFiles) {
     $p = if ([IO.Path]::IsPathRooted($f)) { $f } else { Join-Path $WorkDir $f }
-    if (-not (Test-Path $p -PathType Leaf)) { Fail "IncludeFiles: file not found: $p" }
-    $totalBytes += (Get-Item $p).Length
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { Fail "IncludeFiles: file not found: $p" }
+    $p = Get-RealPath (Resolve-Path -LiteralPath $p).ProviderPath   # follow symlinks, so the checks see the real file
+    $totalBytes += (Get-Item -LiteralPath $p).Length
     if ($totalBytes -gt $MaxIncludeKB * 1KB) { Fail "IncludeFiles total exceeds the $MaxIncludeKB KB limit." }
     $name = Split-Path $p -Leaf
     if ($name -match $SecretPattern) { Fail "Refusing to include sensitive file: $name" }
+    Assert-FileAllowed $p
     [void]$sb.AppendLine("`n---`n## File: $name`n``````")
     [void]$sb.AppendLine([IO.File]::ReadAllText($p, $utf8))
     [void]$sb.AppendLine('```')
@@ -715,7 +730,7 @@ $argList += @('--mode', $agyMode, '--settings', $settingsPath, '--add-dir', $Tas
 foreach ($d in $AddDirFull) { $argList += @('--add-dir', $d) }
 if ($convId) { $argList += @('--conversation', $convId) }
 if ($JsonSchema) {
-    $argList += @('--json-schema', (Resolve-Path $JsonSchema).Path)
+    $argList += @('--json-schema', (Resolve-Path -LiteralPath $JsonSchema).ProviderPath)
 }
 if ($Power -eq 'workflow') {
     $instruction += " Only the workflow script itself may run outside the sandbox. Inside the script use only agent()/parallel() orchestration: no direct file system, network, subprocess or os calls. Every shell command must run in the sandbox."
@@ -747,13 +762,13 @@ if (-not $NoSession) {
         } catch [IO.IOException] {
             # Lock stores "id|PID"; if the owner is not a powershell process (killed wrapper), the lock is stale
             $owner = 0
-            [void][int]::TryParse(((Get-Content $lk -Raw -ErrorAction SilentlyContinue) -split '\|')[1], [ref]$owner)
+            [void][int]::TryParse(((Get-Content -LiteralPath $lk -Raw -ErrorAction SilentlyContinue) -split '\|')[1], [ref]$owner)
             $op = if ($owner) { Get-Process -Id $owner -ErrorAction SilentlyContinue } else { $null }
-            $fresh = (Test-Path $lk) -and ((Get-Date) - (Get-Item $lk).LastWriteTime).TotalSeconds -lt 5
+            $fresh = (Test-Path -LiteralPath $lk) -and ((Get-Date) - (Get-Item -LiteralPath $lk).LastWriteTime).TotalSeconds -lt 5
             if (($op -and $op.ProcessName -match '^(powershell|pwsh)') -or (-not $owner -and $fresh) -or $attempt -eq 2) {
                 Fail "This project/mode session is busy in another run (PID $owner). Wait or pass -NoSession for parallel jobs."
             }
-            Remove-Item $lk -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $lk -Force -ErrorAction SilentlyContinue
         }
     }
 }
@@ -761,7 +776,7 @@ try {
 if ($tempAgent) { [IO.File]::WriteAllText($tempAgent, $src, $utf8) }
 if ($compactVal) { $env:AGY_CLI_AUTO_COMPACT_OVERRIDE = $compactVal }
 $stdinFile = Join-Path $RunsDir 'empty-stdin.txt'
-if (-not (Test-Path $stdinFile)) { [IO.File]::WriteAllText($stdinFile, '') }
+if (-not (Test-Path -LiteralPath $stdinFile)) { [IO.File]::WriteAllText($stdinFile, '') }
 
 # Proactive quota measurement (before) + git snapshot in shell modes (detects any .git tampering)
 $qBefore = Get-Quota
@@ -769,7 +784,7 @@ if ($qBefore) { Write-Live ("  quota (before): 5h {0:N1}% | weekly {1:N1}% | 5h 
 function Get-GitSnapshot($dir) {
     $ErrorActionPreference = 'Continue'
     $hooks = Join-Path $gitCommon 'hooks'
-    $hookSig = if (Test-Path $hooks) { (Get-ChildItem $hooks -File | ForEach-Object { "$($_.Name):$($_.Length):$($_.LastWriteTimeUtc.Ticks)" }) -join ';' } else { '' }
+    $hookSig = if (Test-Path -LiteralPath $hooks) { (Get-ChildItem -LiteralPath $hooks -File | ForEach-Object { "$($_.Name):$($_.Length):$($_.LastWriteTimeUtc.Ticks)" }) -join ';' } else { '' }
     $cfgSig = (@((Join-Path $gitCommon 'config'), (Join-Path $gitDir 'config.worktree'), (Join-Path $dir '.git')) | ForEach-Object {
         if (Test-Path -LiteralPath $_ -PathType Leaf) { (Get-FileHash -LiteralPath $_ -Algorithm SHA1).Hash } else { '-' } }) -join ','
     return "{0}|{1}|{2}|{3}" -f (& $Git -C $dir rev-parse HEAD 2>$null), (& $Git -C $dir rev-parse --abbrev-ref HEAD 2>$null), $cfgSig, $hookSig
@@ -777,7 +792,7 @@ function Get-GitSnapshot($dir) {
 $gitBefore = if ($ShellOn -and $isGit -and -not $useSandbox) { Get-GitSnapshot $WorkDir } else { $null }
 $imgStart = Get-Date
 $sw = [Diagnostics.Stopwatch]::StartNew()
-$proc = Start-Process -FilePath $Agy -ArgumentList $argStr -WorkingDirectory $RunDir -NoNewWindow -PassThru `
+$proc = Start-Process -FilePath $Agy -ArgumentList $argStr -WorkingDirectory ([Management.Automation.WildcardPattern]::Escape($RunDir)) -NoNewWindow -PassThru `
         -RedirectStandardOutput $outFile -RedirectStandardError $errFile -RedirectStandardInput $stdinFile
 $null = $proc.Handle   # acquire handle early so ExitCode remains readable
 $env:AGY_CLI_AUTO_COMPACT_OVERRIDE = $oldCompact
@@ -797,7 +812,7 @@ function Format-ToolParams($params) {
     return $j.Substring(0, [Math]::Min(120, $j.Length))
 }
 function Read-Events {
-    if (-not (Test-Path $outFile)) { return }
+    if (-not (Test-Path -LiteralPath $outFile)) { return }
     $fs = [IO.File]::Open($outFile, 'Open', 'Read', 'ReadWrite')
     try {
         if ($fs.Length -le $state.pos) { return }
@@ -887,11 +902,11 @@ Start-Sleep -Milliseconds 300
 Read-Events
 $sw.Stop()
 $exit = if ($proc.HasExited) { $proc.ExitCode } else { -1 }
-$stderr = if (Test-Path $errFile) { [IO.File]::ReadAllText($errFile, $utf8) } else { '' }
+$stderr = if (Test-Path -LiteralPath $errFile) { [IO.File]::ReadAllText($errFile, $utf8) } else { '' }
 } finally {
     # Always clean up on error/cancel: release lock, remove temp agent, restore env var, kill lingering agy
-    if ($lockFile) { Remove-Item $lockFile -Force -ErrorAction SilentlyContinue }
-    if ($tempAgent) { Remove-Item $tempAgent -Force -ErrorAction SilentlyContinue }
+    if ($lockFile) { Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue }
+    if ($tempAgent) { Remove-Item -LiteralPath $tempAgent -Force -ErrorAction SilentlyContinue }
     $env:AGY_CLI_AUTO_COMPACT_OVERRIDE = $oldCompact
     if ($proc -and -not $proc.HasExited) { & taskkill /T /F /PID $proc.Id 2>$null | Out-Null }
 }
@@ -932,13 +947,13 @@ if ($gitBefore) { $gitTampered = ((Get-GitSnapshot $WorkDir) -ne $gitBefore) }
 $savedImages = @()
 if ($Mode -eq 'image' -and $conv) {
     $artDir = Join-Path $BrainDir $conv
-    if (Test-Path $artDir) {
+    if (Test-Path -LiteralPath $artDir) {
         $dest = if ($OutDir) { $OutDir } else { Join-Path $ImgRoot $id }
-        $found = Get-ChildItem $artDir -Recurse -File -Include *.png,*.jpg,*.jpeg,*.webp -ErrorAction SilentlyContinue |
+        $found = Get-ChildItem -LiteralPath $artDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '^\.(png|jpe?g|webp)$' } |   # -Include is ignored with -LiteralPath in PS 5.1
                  Where-Object { $_.LastWriteTime -ge $imgStart.AddSeconds(-5) }
         if ($found) {
             New-Item -ItemType Directory -Force $dest | Out-Null
-            foreach ($f in $found) { Copy-Item $f.FullName -Destination $dest -Force; $savedImages += (Join-Path $dest $f.Name) }
+            foreach ($f in $found) { Copy-Item -LiteralPath $f.FullName -Destination $dest -Force; $savedImages += (Join-Path $dest $f.Name) }
         }
     }
 }
@@ -982,7 +997,7 @@ $entry = [ordered]@{
     qw_before = if ($qBefore) { $qBefore.w } else { $null }; qw_after = if ($qAfter) { $qAfter.w } else { $null }
 }
 Use-StateLock { [IO.File]::AppendAllText($LogFile, ($entry | ConvertTo-Json -Compress) + "`r`n", $utf8) }
-$todayCount = @(Get-Content $LogFile -Encoding UTF8 | Where-Object { $_ -like "*`"date`":`"$today`"*" }).Count
+$todayCount = @(Get-Content -LiteralPath $LogFile -Encoding UTF8 | Where-Object { $_ -like "*`"date`":`"$today`"*" }).Count
 $ctxTxt = if ($Window) { "{0:N0}K ({1:P0} / 512K)" -f ($state.ctx / 1000), ($state.ctx / $Window) } else { "{0:N0}K" -f ($state.ctx / 1000) }
 Write-Live ("[done] {0} | {1:N0}s | ctx {2} | denials {3} | {4}" -f $status, $entry.seconds, $ctxTxt, $state.denials, $quota)
 

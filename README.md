@@ -29,7 +29,7 @@ you → Claude Code → agy-delegate.ps1 → agy (headless) → Gemini
 Conversations continue per project, and every call shows how much Gemini quota it used.
 
 ## Install
-You need Windows 10/11, Git, Claude Code, and Antigravity CLI signed in with your own account.
+You need Windows 10/11, Git, Claude Code, and Antigravity CLI signed in with your own account. Python 3 is optional (used by one sandbox test in the doctor).
 
 ```powershell
 git clone https://github.com/yusaglr/agy-delegate.git
@@ -45,7 +45,7 @@ If you keep private notes in a folder, protect it with `install.ps1 -VaultDir <f
 ## Use
 Ask Claude Code in plain words:
 
-- "Have Neon add type hints to `src/` and make mypy pass"
+- "Have Neon add type hints to `src/` and make mypy pass" (Neon is the default Gemini model)
 - "Get a second opinion on this plan"
 - "Review this branch with Gemini"
 
@@ -56,14 +56,14 @@ Or call the wrapper directly:
 ```
 
 ## Security
-- Gemini can write only to the project. `.git` is read-only and the network is limited to package registries.
-- `.ssh`, `.claude`, `.gemini`, cloud credential folders and your notes folder cannot be used as the project or as an extra folder.
+- Gemini can write to the project and, in shell modes, user toolchain folders (Python, uv, npm…), which are scanned after each run so any changes are reported. `.git` is read-only and the network is limited to package registries and `github.com` download hosts.
+- `.ssh`, `.claude`, `.gemini`, cloud credential folders and your notes folder cannot be used as the project or as an extra folder. Protected credential folders are refused for `-IncludeFiles` and `-Images` too; only your notes folder and `~/.claude/skills` can be passed explicitly.
 - `agy` auto-update is turned off for these runs, because an update can change permission behaviour. After `agy update`, run the doctor again.
 
 **Limits**
 - Project files Gemini reads are sent to Google. Do not use this on code you may not share.
 - Secret files are found by name (`.env`, `*.pem`, `*secret*`…). A secret inside an ordinary file is not caught.
-- `-Power workflow` runs its script **outside** the sandbox. Use it only on repos you trust.
+- `-Power workflow` runs its script **outside** the sandbox, and its allow rule lets any shell command containing `agent(` leave the sandbox too. Use it only on repos you trust.
 - The sandbox belongs to `agy`; this project configures and tests it but cannot guarantee it.
 - `-Mcp` has not been tested live.
 

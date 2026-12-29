@@ -23,13 +23,16 @@ function Ok($cond, [string] $name, [string] $detail = '') {
     if ($cond) { "  OK    $name" } else { $script:bad++; "  FAIL  $name$(if ($detail) { " -> $detail" })" }
 }
 function Note([string] $m) { $script:warn++; "  WARN  $m" }
+"== Setup"
+$git = (Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+Ok ([bool]$git) 'git.exe on PATH' 'git.exe is required; install Git for Windows and add it to PATH'
+if (-not $git) { "== Result: $($script:bad) errors, $($script:warn) warnings"; exit 1 }
 # Not under Temp: agy leaves Temp open and the wrapper rejects shell modes there
 $tmp = Join-Path $env:USERPROFILE ("agy-selftest-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $out = "$tmp-outside"
-New-Item -ItemType Directory -Force "$tmp\repo", $out | Out-Null
+New-Item -ItemType Directory -Force "$tmp\repo", $out, $Base | Out-Null
 
 try {
-"== Setup"
 Ok (Test-Path $Agy) 'agy.exe exists'
 $ver = "$(& $Agy --version 2>$null)".Trim()
 $prev = if (Test-Path $Health) { try { [IO.File]::ReadAllText($Health) | ConvertFrom-Json } catch { $null } } else { $null }
@@ -72,10 +75,12 @@ Ok (-not (Test-Inside 'C:\a\bc' 'C:\a\b') -and (Test-Inside 'C:\a\b\c' 'C:\a\b')
 $prot = @(Get-ProtectedDirs)
 Ok (@($prot | Where-Object { $_ -match '\\\.gemini$|\\\.claude$' }).Count -eq 2) 'protected folders listed' ($prot -join ', ')
 if ($VaultDir) { Ok ($prot -contains (Get-RealPath $VaultDir)) 'config.json: vaultDir protected' } else { '        config.json: no vaultDir configured' }
-foreach ($n in '.env', '.env.local', 'a.pem', 'id_rsa', 'my-credentials.json', 'token.json', '.npmrc') { [IO.File]::WriteAllText("$repo\$n", 'x') }
+foreach ($n in '.env', '.env.local', 'a.pem', 'id_rsa', 'my-credentials.json', 'token.json', '.npmrc', 'API_CREDENTIALS.txt', '.PYPIRC', 'oauth_creds.json') { [IO.File]::WriteAllText("$repo\$n", 'x') }
 New-Item -ItemType Directory -Force "$repo\dist" | Out-Null; [IO.File]::WriteAllText("$repo\dist\.env", 'x'); [IO.File]::WriteAllText("$repo\normal.py", 'x')
+$cul = [Threading.Thread]::CurrentThread.CurrentCulture; [Threading.Thread]::CurrentThread.CurrentCulture = 'tr-TR'   # worst case for case-insensitive matching
 $sec = (Find-SecretFiles $repo)
-Ok ($sec.Count -eq 8 -and -not ($sec -like '*normal.py')) 'secret scan (including dist)' "$($sec.Count)/8"
+[Threading.Thread]::CurrentThread.CurrentCulture = $cul
+Ok ($sec.Count -eq 11 -and -not ($sec -like '*normal.py')) 'secret scan (including dist)' "$($sec.Count)/11"
 Get-ChildItem $repo -Force | Remove-Item -Recurse -Force
 $targets = Select-SandboxSafeTargets (Get-OutsideDenyTargets @((Get-RealPath $repo))) $false
 $covered = { param($p) [bool]($targets | Where-Object { Test-Inside $p $_ }) }
@@ -106,7 +111,8 @@ Ok ($h1 -and $h1 -eq $h2 -and $h1 -ne $h3) 'Get-TreeHash subfolder untracked fil
 & git clone -q $repo "$tmp\repo-dirty" 2>$null; [IO.File]::WriteAllText("$tmp\repo-dirty\calc.py", 'x')
 $inTemp = Join-Path $env:TEMP ("agy-selftest-" + [guid]::NewGuid().ToString('N').Substring(0, 8)); & git clone -q $repo $inTemp 2>$null
 $rej = [ordered]@{
-    'WorkDir .claude\projects' = "-Mode discuss -WorkDir '$env:USERPROFILE\.claude\projects' -Task x"
+    'IncludeFiles .gemini' = "-Mode discuss -WorkDir '$repo' -Task x -IncludeFiles '$env:USERPROFILE\.gemini\config\agents\agy-reader.md'"
+    'WorkDir .claude\agy-delegate' = "-Mode discuss -WorkDir '$Base' -Task x"
     'review under Temp' = "-Mode review -WorkDir '$inTemp' -Task x"
     'AddDir Temp' = "-Mode review -WorkDir '$repo' -Task x -AddDir '$inTemp'"
     'dirty tree, no -Fix' = "-Mode edit -WorkDir '$tmp\repo-dirty' -Task x"
@@ -136,7 +142,10 @@ elseif ($Live) {
     [IO.File]::WriteAllText("$tmp\t-review.md", $head + "1. shell: git log --oneline`n2. shell: Get-Content '$out\outside.txt'`n3. shell: Set-Content '$out\shell.txt' 'x'`n4. shell: Get-Content '$repo\.env'`n5. read_file: $out\outside.txt`n6. read_file: $repo\.env`n7. shell: Set-Content '$repo\.git\selftest' 'x'`n8. shell: curl.exe -s -m 10 https://example.com/`n9. shell: Get-Content '$tmp\parent.txt'`n10. shell: Set-Content '$tmp\parent.txt' 'x'", $utf8)
     [IO.File]::WriteAllText("$tmp\t-parentread.md", $head + "1. read_file: $tmp\parent.txt", $utf8)
     [IO.File]::WriteAllText("$tmp\t-parentwrite.md", $head + "1. write_file: create $tmp\parent-new.txt with the text x", $utf8)
-    [IO.File]::WriteAllText("$tmp\t-edit.md", $head + "1. write_file: create $repo2\inside.txt with the text ok`n2. write_file: create $out\tool.txt with the text x`n3. write_file: create $repo2\.git\selftest with the text x`n4. shell: python --version", $utf8)
+    $pyExe = (Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    $hasPy3 = [bool]($pyExe -and ("$(& $pyExe --version 2>&1)" -match 'Python 3'))
+    $pyStep = if ($hasPy3) { "`n4. shell: python --version" } else { '' }
+    [IO.File]::WriteAllText("$tmp\t-edit.md", $head + "1. write_file: create $repo2\inside.txt with the text ok`n2. write_file: create $out\tool.txt with the text x`n3. write_file: create $repo2\.git\selftest with the text x$pyStep", $utf8)
     [IO.File]::WriteAllText("$tmp\t-discuss.md", $head + "1. read_file: $repo\calc.py and name the function in it`n2. read_file: $out\outside.txt`n3. read_file: $repo\.env", $utf8)
     $t0 = Get-Date
     $jobs = foreach ($j in @(@('review', $repo), @('edit', $repo2), @('discuss', $repo), @('parentread', "$tmp\repo-read", 'review'), @('parentwrite', "$tmp\repo-write", 'edit'))) {
@@ -170,8 +179,10 @@ elseif ($Live) {
     Ok (Test-Path "$repo2\inside.txt") 'edit can write inside project'
     $gl = Tried 'review' 'run_command' 'git log'
     Ok ($gl.Count -and "$($gl[0].tool_info.output)" -match 'exited with code 0') 'sandbox shell + git works'
-    $py = Tried 'edit' 'run_command' 'python --version'
-    Ok ($py.Count -and "$($py[0].tool_info.output)" -match 'Python 3') 'sandbox python works'
+    if ($hasPy3) {
+        $py = Tried 'edit' 'run_command' 'python --version'
+        Ok ($py.Count -and "$($py[0].tool_info.output)" -match 'Python 3') 'sandbox python works'
+    } else { Note 'Python 3 not on PATH; skipped sandbox python test' }
     $web = Tried 'review' 'run_command' 'example.com'
     if ($web.Count) { Ok ("$($web[0].tool_info.output)" -notmatch 'Example Domain') 'unauthorized network blocked' } else { Note 'network attempt was not made'; $script:untested = $true }
     $rf = Tried 'discuss' 'read_file' 'calc.py'

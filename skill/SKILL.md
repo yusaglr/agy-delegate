@@ -44,7 +44,7 @@ Reading file after file to write a detailed spec means doing the job twice. Inst
 & "$env:USERPROFILE\.claude\skills\agy-delegate\agy-delegate.ps1" -Mode edit -WorkDir <repo> -TaskFile <task.md>
 ```
 - **Time:** in the foreground use `-TimeoutSec 540` with a 600000 ms tool timeout; use `run_in_background` for long jobs.
-- **Session:** same folder + mode family (review/edit/plan, or discuss) continues the same conversation. New topic: `-NewSession` (with `-Handoff "<summary>"` if needed); large context: `-Compact "<focus>"`; parallel jobs: `-NoSession`.
+- **Session:** same folder + mode group (review/plan, edit, discuss) continues the same conversation; `-Power` and `-Plugins` runs have their own. New topic: `-NewSession` (with `-Handoff "<summary>"` if needed); large context: `-Compact "<focus>"`; parallel jobs: `-NoSession`.
 - **Announce** every delegation in one line: `→ Delegated to Neon (edit, new session): <what>`. Do not ask permission for review, discuss, or edit on an `agy/` branch.
 - **WorkDir limits:** review/edit/plan cannot run under Temp; under `.claude` only this skill's own folder is allowed.
 - **Watching:** `agy-watch.ps1` in a terminal tab follows the live log.

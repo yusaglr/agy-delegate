@@ -28,10 +28,10 @@ function Copy-Tree([string] $src, [string] $dst, [string] $tag) {
             if ((Get-FileHash -LiteralPath $to).Hash -eq (Get-FileHash -LiteralPath $f.FullName).Hash) { continue }
             $b = Join-Path (Join-Path $backup $tag) $rel
             New-Item -ItemType Directory -Force (Split-Path $b) | Out-Null
-            Copy-Item -LiteralPath $to $b
+            Copy-Item -LiteralPath $to -Destination $b
         }
         New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
-        Copy-Item -LiteralPath $f.FullName $to -Force
+        Copy-Item -LiteralPath $f.FullName -Destination $to -Force
         "  $tag\$rel"
     }
 }
@@ -40,13 +40,20 @@ function Copy-Tree([string] $src, [string] $dst, [string] $tag) {
 # The config goes first, so the new wrapper never runs without the vault protection
 if ($VaultDir) {
     New-Item -ItemType Directory -Force $base | Out-Null
-    [IO.File]::WriteAllText((Join-Path $base 'config.json'), (@{ vaultDir = $VaultDir } | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
+    $cfgPath = Join-Path $base 'config.json'
+    $cfgJson = (@{ vaultDir = $VaultDir } | ConvertTo-Json)
+    if ((Test-Path -LiteralPath $cfgPath) -and ([IO.File]::ReadAllText($cfgPath) -ne $cfgJson)) {
+        New-Item -ItemType Directory -Force $backup | Out-Null
+        Copy-Item -LiteralPath $cfgPath -Destination (Join-Path $backup 'config.json')
+    }
+    [IO.File]::WriteAllText($cfgPath, $cfgJson, (New-Object Text.UTF8Encoding $false))
     "  config.json (vaultDir = $VaultDir)"
 }
 Copy-Tree (Join-Path $PSScriptRoot 'skill') $skillDst 'skill'
 Copy-Tree (Join-Path $PSScriptRoot 'agents') $agentDst 'agents'
-if (Test-Path $backup) { "Previous files backed up to: $backup" }
-if (-not (Test-Path (Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'))) { Write-Warning 'agy.exe not found. Install Antigravity CLI and sign in first: https://antigravity.google' }
+if (Test-Path -LiteralPath $backup) { "Previous files backed up to: $backup" }
+if (-not (Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue)) { Write-Warning 'git.exe not found on PATH. Install Git for Windows before running agy-doctor.ps1 or agy-delegate.ps1.' }
+if (-not (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'))) { Write-Warning 'agy.exe not found. Install Antigravity CLI and sign in first: https://antigravity.google' }
 ""
 "Next, verify the sandbox (5 cheap Gemini calls). No job starts before this passes:"
 "  powershell -ExecutionPolicy Bypass -File `"$skillDst\agy-doctor.ps1`" -Live"
